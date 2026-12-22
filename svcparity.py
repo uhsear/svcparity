@@ -69,6 +69,16 @@ PROP_KEYS = (
     "maxRecordCount", "maxBufferCount", "maxImageHeight", "maxImageWidth",
     "maxDomainCodeCount", "antialiasingMode", "textAntialiasingMode",
     "schemaLockingEnabled",
+    # Date time zones. A publish can drop these, and every date then shifts with
+    # no error. Esri's pages spell three of them Daylight and Timezone, and
+    # service JSON has carried DayLight and TimeZone, so both forms are here.
+    "dateFieldsTimezoneID", "dateFieldsTimezoneIANAID",
+    "dateFieldsRespectsDaylightSavingTime",
+    "dateFieldsRespectsDayLightSavingTime",
+    "preferredTimeZoneID", "preferredTimeZoneIANAID",
+    "preferredTimeZoneRespectsDaylightSavingTime",
+    "preferredTimeZoneRespectsDayLightSavingTime",
+    "datesInUnknownTimezone", "datesInUnknownTimeZone",
 )
 
 # Extension fields saved and restored for every extension, besides its
@@ -390,6 +400,8 @@ def check_state_doc(doc, where):
                       for k, v in doc["items"].items()))
     if not ok:
         raise UsageError("%s is not a svcparity snapshot" % where)
+    if "server" in doc:
+        check_url(norm(doc["server"]))
     return doc
 
 
@@ -501,10 +513,30 @@ def is_service(doc):
                     for e in doc.get("extensions", [])))
 
 
+def server_key(url):
+    """The parts of a server URL that decide which site it is."""
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return parts.hostname, port, parts.path.rstrip("/").lower()
+
+
+def server_doubt(state, client):
+    """Why a snapshot may belong to another site than --server, or None. Two
+    sites can hold a service of the same name, so the name proves nothing."""
+    if "server" not in state:
+        return ("the snapshot does not say which server it was taken on (an "
+                "older svcparity wrote it)")
+    if server_key(state["server"]) != server_key(client.server):
+        return "the snapshot was taken on %s, not on %s" % (state["server"],
+                                                            client.server)
+    return None
+
+
 class Client(object):
     """The Administrator API calls this tool makes, and the portal reads."""
 
     def __init__(self, server, portal, token, portal_token):
+        self.server = server
         self.admin = server + "/admin"
         self.portal = portal + "/sharing/rest" if portal else None
         self.token, self.portal_token = token, portal_token
@@ -643,8 +675,8 @@ def cmd_snapshot(args, client):
     items = {}
     for item_id in args.item or []:
         items[item_id] = client.get_item(item_id)
-    doc = {"format": FORMAT, "services": services, "items": items,
-           "withheld": withheld}
+    doc = {"format": FORMAT, "server": client.server, "services": services,
+           "items": items, "withheld": withheld}
     say(json.dumps(doc, indent=1, sort_keys=True))
     for svc, names in sorted(withheld.items()):
         say("svcparity: %s: left out of the snapshot: %s"
@@ -687,6 +719,9 @@ def cmd_diff_restore(args, client, state, restore):
     live_items = read_items(client, sorted(state["items"]))
     sharing = diff_sharing(state["items"], live_items)
     report(rows, sharing, no_provider(state))
+    doubt = server_doubt(state, client)
+    if doubt:
+        say("note: " + doubt)
     unreadable = any(r.error for r in rows) or None in live_items.values()
     compared = sum(len(flatten(state["services"][r.svc]))
                    for r in rows if not r.error) + len(state["items"])
@@ -709,6 +744,10 @@ def apply_restore(args, client, state, pending, sharing_left):
     todo = [r for r in pending if any(c.how != "stuck" for c in r.changes)]
     stuck_left = sum(1 for r in pending for c in r.changes if c.how == "stuck")
     problems = []
+    doubt = server_doubt(state, client)
+    if todo and doubt and not args.allow_other_server:
+        problems.append(doubt + ". Pass --allow-other-server if --server is the "
+                                "right site.")
     for row in todo:
         edits = [c for c in row.changes if c.how == "edit"]
         keys = secret_keys(row.live)
@@ -727,7 +766,8 @@ def apply_restore(args, client, state, pending, sharing_left):
         say("REFUSED: " + problem, err=True)
     if problems:
         return True, False, len(pending)
-    backup = {"format": FORMAT, "items": {}, "withheld": {},
+    backup = {"format": FORMAT, "server": client.server, "items": {},
+              "withheld": {},
               "services": dict((r.svc, extract_state(r.live)[0]) for r in todo)}
     if todo:
         write_backup(args.backup, backup)
@@ -800,13 +840,13 @@ ALLOWED = {
     "snapshot": ("server", "service", "portal", "item"),
     "diff": ("server", "state", "portal"),
     "restore": ("server", "state", "portal", "apply", "backup",
-                "allow_edit_capabilities"),
+                "allow_edit_capabilities", "allow_other_server"),
     "self_test": (),
 }
 REQUIRED = {"snapshot": ("server", "service"), "diff": ("server", "state"),
             "restore": ("server", "state"), "self_test": ()}
 OPTIONS = ("server", "service", "state", "portal", "item", "apply", "backup",
-           "allow_edit_capabilities")
+           "allow_edit_capabilities", "allow_other_server")
 
 
 def build_parser():
@@ -842,6 +882,10 @@ def build_parser():
     ap.add_argument("--allow-edit-capabilities", dest="allow_edit_capabilities",
                     action="store_true",
                     help="allow a restore that turns edit capabilities on")
+    ap.add_argument("--allow-other-server", dest="allow_other_server",
+                    action="store_true",
+                    help="allow a restore from a snapshot of another server URL, "
+                         "or from one that names no server")
     return ap
 
 
@@ -859,6 +903,8 @@ def validate(args):
         raise UsageError("--apply and --backup go together")
     if args.allow_edit_capabilities and not args.apply:
         raise UsageError("--allow-edit-capabilities needs --apply")
+    if args.allow_other_server and not args.apply:
+        raise UsageError("--allow-other-server needs --apply")
     return mode
 
 
@@ -1473,8 +1519,23 @@ def _self_test(stub, tmp, clock):
               "a service description with %s is not accepted  "
               "<-- pinned defect" % label)
 
+    zoned = fixture_service("Roads")
+    zoned["properties"].update({
+        "dateFieldsTimezoneID": "Eastern Standard Time",
+        "dateFieldsRespectsDayLightSavingTime": "true",
+        "datesInUnknownTimeZone": "false"})
+    lost = plan(extract_state(zoned)[0], fixture_service("Roads"))
+    check([c.path[1] for c in lost] == [
+        "dateFieldsRespectsDayLightSavingTime", "dateFieldsTimezoneID",
+        "datesInUnknownTimeZone"]
+        and apply_changes(fixture_service("Roads"), lost)["properties"]
+        == zoned["properties"],
+          "date time-zone keys that a publish dropped are reported and put back  "
+          "<-- pinned defect")
+
     # ---- files and the command line
-    good_doc = {"format": FORMAT, "services": {SVC1: state}, "items": {}}
+    good_doc = {"format": FORMAT, "server": stub.url + "/arcgis",
+                "services": {SVC1: state}, "items": {}}
     check(load_state(save("good.json", good_doc))["services"][SVC1] == state,
           "a snapshot file loads")
     bad_docs = [
@@ -2044,6 +2105,46 @@ def _self_test(stub, tmp, clock):
     check(code == 0 and stub.services[SVC1]["extensions"][0]["capabilities"]
           == "Query,Create",
           "--allow-edit-capabilities lets that same restore through")
+    # ---- restore: the wrong site
+    overwrite(SVC1)
+    stub.log[:] = []
+    other = save("other.json", dict(good_doc, server="https://b.example/arcgis"))
+    unnamed = save("unnamed.json", dict((k, v) for k, v in good_doc.items()
+                                        if k != "server"))
+    never = tmpfile("never-site.json")
+    code, out, err = cli(["--restore", "--state", other, "--apply", "--backup",
+                          never] + srv, **tok)
+    check(code == 5 and "REFUSED: the snapshot was taken on https://b.example"
+          in err and not posts() and not os.path.exists(never),
+          "a snapshot of another server is not restored onto this one, although "
+          "the service name is the same  <-- pinned defect")
+    code, out, err = cli(["--restore", "--state", unnamed, "--apply", "--backup",
+                          never] + srv, **tok)
+    check(code == 5 and "does not say which server" in err and not posts()
+          and not os.path.exists(never),
+          "an older snapshot that names no server is refused too")
+    code, out, err = cli(["--diff", "--state", other] + srv, **tok)
+    check(code == 1 and "note: the snapshot was taken on https://b.example" in out,
+          "a diff against another server's snapshot runs, with a note")
+    code, out, err = cli(["--restore", "--state", unnamed, "--allow-other-server"]
+                         + srv, **tok)
+    check(code == 64 and "--allow-other-server needs --apply" in err,
+          "--allow-other-server without --apply is refused")
+    code, out, err = cli(["--restore", "--state", unnamed, "--apply", "--backup",
+                          tmpfile("undo-unnamed.json"), "--allow-other-server"]
+                         + srv, **tok)
+    check(code == 0 and stub.services[SVC1]["maxInstancesPerNode"] == 6,
+          "--allow-other-server restores from a snapshot that names no server")
+    check(server_key("https://GIS.example/arcgis") ==
+          server_key("https://gis.example:443/ArcGIS/")
+          and server_key("https://gis.example:6443/arcgis")
+          != server_key("https://gis.example/arcgis"),
+          "case, a trailing slash and the default port do not make another "
+          "server, and another port does")
+    code, out, err = cli(["--diff", "--state",
+                          save("odd.json", dict(good_doc, server=["x"]))] + srv,
+                         **tok)
+    check(code == 64, "a snapshot whose server is not a URL is refused")
     overwrite(SVC1)
 
     # ---- restore: the real thing
@@ -2213,7 +2314,8 @@ def _self_test(stub, tmp, clock):
     overwrite(SVC3)
     vault_snap = tmpfile("vault.json")
     with io.open(vault_snap, "w", encoding="ascii") as fh:
-        fh.write(json.dumps({"format": FORMAT, "items": {}, "services": {
+        fh.write(json.dumps({"format": FORMAT, "server": stub.url + "/arcgis",
+                             "items": {}, "services": {
             SVC3: extract_state(fixture_service("Vault", extras="secret"))[0]}}))
     stub.log[:] = []
     code, out, err = cli(["--restore", "--state", vault_snap] + srv, **tok)

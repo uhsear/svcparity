@@ -79,7 +79,7 @@ PASS  a service whose JSON carries a credential-like key is never edited, becaus
 ...
 PASS  no token, password or extension credential appears in anything any run above printed or wrote
 --------------------------------------------------------------------
-214 assertions, 0 failed
+222 assertions, 0 failed
 ```
 
 ## Requirements
@@ -158,6 +158,7 @@ VERDICT: MATCH
 | `--apply` | restore | Perform the restore. Without it, nothing is written. |
 | `--backup FILE` | restore | Where the pre-restore state goes. Required with `--apply`. The file must not exist. |
 | `--allow-edit-capabilities` | restore | Allow a restore that turns edit capabilities on. |
+| `--allow-other-server` | restore | Allow a restore from a snapshot of another server URL, or from an older snapshot that names no server. |
 
 Credentials come from the environment and never from a flag.
 
@@ -196,6 +197,7 @@ Exit codes:
 | Provider | `provider`, restored through `changeProvider` |
 | Pool and instances | `minInstancesPerNode`, `maxInstancesPerNode`, `maxWaitTime`, `maxStartupTime`, `maxIdleTime`, `maxUsageTime`, `recycleInterval`, `loadBalancing`, `isolationLevel` |
 | Service properties | `maxRecordCount`, `maxBufferCount`, `maxImageHeight`, `maxImageWidth`, `maxDomainCodeCount`, `antialiasingMode`, `textAntialiasingMode`, `schemaLockingEnabled` |
+| Date time zones, in the same object | `dateFieldsTimezoneID`, `dateFieldsTimezoneIANAID`, `dateFieldsRespectsDaylightSavingTime`, `preferredTimeZoneID`, `preferredTimeZoneIANAID`, `preferredTimeZoneRespectsDaylightSavingTime`, `datesInUnknownTimezone` |
 | Each extension | `enabled`, `capabilities` and its `properties` |
 
 The lists are the `CONFIGURATION` block at the top of the file. Esri's
@@ -208,6 +210,10 @@ It describes the record limit and the antialiasing settings in words and gives n
 them. I took `maxRecordCount`, `maxBufferCount`, `antialiasingMode`, `textAntialiasingMode` and the
 top-level `provider` key from service JSON that I have read. I found no Esri page that shows
 `provider` in the service JSON.
+
+The Edit Service page names every time-zone key in the table. Service JSON that I have read spells
+three of them `DayLight` and `TimeZone`, so the tool saves either spelling and puts back the one it
+found. When a publish drops these keys, every date in the service can shift with no error.
 
 The tool does not save the rest of the service JSON, and this is on purpose. The `properties`
 object also holds the path of the service definition that the overwrite just installed. Posting
@@ -242,6 +248,10 @@ that links the two, so you name each item with `--item`.
   groups of a snapshot file against the allowlist when it reads the file. A hand-edited key such
   as `pool.serviceName` or `properties.filePath` is refused with exit 64, because the edit call
   would send it to the server.
+- **A snapshot belongs to one server.** `--snapshot` records the server URL, and `--apply` refuses
+  with exit 5 when `--server` names another one. A test site and a live site often hold a service of
+  the same name. A snapshot from a version before this check names no server, so `--apply` refuses it
+  too. `--allow-other-server` lets either one through. `--diff` and a plan print a note and go on.
 - **`--apply` needs `--backup`.** The tool writes the pre-restore state to a file that must not
   exist, before its first write. It makes no file when no service needs a change.
 - **A failed restore puts the service back.** After each restore the tool waits until the service
@@ -309,6 +319,8 @@ Every row ran against the local stub, through `main()`, with the output checked.
 | A redirect is not followed, so the token stays with the host you named | `a redirect is an error`: a second stub records every request it gets |
 | A snapshot with a UTF-8 byte order mark loads, and a UTF-16 one is refused with its cause | The byte order mark and UTF-16 assertions. I also ran Windows PowerShell 5.1 by hand: `>` gave a UTF-16 file that the tool refused, and `\| Set-Content -Encoding ascii` gave a file that matched |
 | A hand-edited snapshot may not name a key outside the allowlist | The `a pool key the tool does not own` and `a property key the tool does not own` assertions |
+| A snapshot of another server, or of no named server, is not applied | The four assertions on `--allow-other-server` and the wrong site |
+| Date time-zone keys that a publish dropped are put back | `date time-zone keys that a publish dropped`, on the plan and the edit body only |
 | A missing `provider` is flagged, not skipped silently | The `no provider` assertions on `--snapshot` and `--diff` |
 | Most code-behaviour statements in Limits | An assertion whose label ends in `(a known limit)`. A fix for one of them fails the self-test, so the README has to change with it. Not pinned: the 60 second timeout (the test uses a shorter one), a stale read that lasts longer than one poll, and the port exhaustion on a busy host |
 | `--backup NUL` discards the backup on Windows | By hand on Windows: the tool printed `backup written: NUL` and no file appeared |
@@ -335,10 +347,9 @@ These are the limits I know. Each one is a fact about the current code.
   ([Change Provider](https://developers.arcgis.com/rest/enterprise-administration/server/change-provider/)).
   The server's error is reported and the service is put back.
 - **TLS.** The tool fails on a certificate that your machine does not trust. Fix the trust store.
-- **Coverage.** Branch coverage on Windows with Python 3.13 is 100 percent (1280 of 1280 statements, 318 of 318 branches). No line is excluded
-  and no line is unreachable offline. I did not install `coverage` on the Linux host, so I did not
-  measure coverage there. Both hosts run the same assertions.
-- **Self-test counts.** The self-test prints 214 assertions on each of four runs: Windows with Python 3.13, 3.12 and 3.9, and Linux with Python 3.12. The Windows and Linux outputs are byte-identical, so no difference needs explaining.
+- **Coverage.** Branch coverage on Windows with Python 3.13 is 100 percent (1324 of 1324 statements, 330 of 330 branches). No line is excluded
+  and no line is unreachable offline. I did not measure coverage on Linux.
+- **Self-test counts.** The self-test prints 222 assertions on Windows with Python 3.13, 3.12, 3.10 and 3.9. The workflow in `.github/workflows/ci.yml` runs it on Windows and Ubuntu for every push.
 - **Busy hosts.** The self-test opens several hundred loopback connections. On a Windows host with its ephemeral ports used up (WinError 10048), reviewers saw many FAIL lines and exit 70 instead of a clean failure. The same test passed once the ports were free, so run it again.
 
 **What it does not compare**
@@ -350,7 +361,7 @@ These are the limits I know. Each one is a fact about the current code.
 - **Withheld names.** The withhold list matches part of a name. `security` (it holds `uri`) and `bypass` (it holds `pass`) are dropped, and drift there reads as a match. The tool names withheld properties when it takes the snapshot, and `--diff` never mentions them.
 - **Edit capabilities.** The guard reads the `capabilities` string of an extension only. A restore can switch on editing through a property such as `syncEnabled` or `allowGeometryUpdates` without `--allow-edit-capabilities`.
 - **A missing extension is not created.** The live service may lack a saved extension. The tool reports it as not restorable and exits 1. The other settings of that service are still restored, and the output still says "restored and read back" for the service.
-- **No cross-site mode.** The tool compares a service with its own earlier snapshot. This version does not compare one site with another.
+- **No cross-site mode.** The tool compares a service with its own earlier snapshot. This version does not compare one site with another. The server check compares URLs, not sites: one site reached through a web adaptor and through port 6443 counts as two, and needs `--allow-other-server`.
 
 **Credentials**
 
