@@ -22,6 +22,9 @@ Sharing is a read-only diff in this version: --item and --portal record an
 item's access level and groups, and --diff reports a change. Nothing here
 writes to the portal.
 
+--layers works the same way for the layer ids of a service. A web map asks for
+a layer by its id, so an overwrite that reorders the map breaks every client.
+
 Credentials come from the environment, never from a flag: SVCPARITY_TOKEN, or
 SVCPARITY_USER with SVCPARITY_PASSWORD, and SVCPARITY_PORTAL_TOKEN for the portal.
 
@@ -329,6 +332,24 @@ def diff_sharing(saved, live):
     return out
 
 
+def diff_layers(saved, live):
+    """Differences in layer and table ids. Read-only, never restored.
+
+    live maps a service to its {id: name}, or to None when it could not be read.
+    """
+    out = []
+    for svc, want in sorted(saved.items()):
+        now = live.get(svc)
+        if now is None:
+            out.append("%s: could not be read" % svc)
+            continue
+        for key in sorted(set(want) | set(now), key=int):
+            if want.get(key) != now.get(key):
+                out.append("%s: id %s is %s, saved %s" % (
+                    svc, key, now.get(key, "(none)"), want.get(key, "(none)")))
+    return out
+
+
 def decide(failed, unreadable, refused, compared, remaining):
     """The exit status. The worst thing that happened wins."""
     if failed:
@@ -387,6 +408,13 @@ def valid_item(item):
             and all(isinstance(g, str) for g in item["groups"]))
 
 
+def valid_layers(layers):
+    return (isinstance(layers, dict)
+            and all(SERVICE_RE.match(svc) and isinstance(ids, dict)
+                    and all(re.match(r"[0-9]+\Z", key) for key in ids)
+                    for svc, ids in layers.items()))
+
+
 def check_state_doc(doc, where):
     """Validate a snapshot document, and refuse a service or item name that is
     not shaped like one, because the name becomes part of a request path."""
@@ -397,7 +425,8 @@ def check_state_doc(doc, where):
         ok = (all(SERVICE_RE.match(k) and valid_state(v)
                   for k, v in doc["services"].items())
               and all(ITEM_RE.match(k) and valid_item(v)
-                      for k, v in doc["items"].items()))
+                      for k, v in doc["items"].items())
+              and valid_layers(doc.get("layers", {})))
     if not ok:
         raise UsageError("%s is not a svcparity snapshot" % where)
     if "server" in doc:
@@ -566,6 +595,16 @@ class Client(object):
     def change_provider(self, svc, provider):
         self._post("/services/%s/changeProvider" % svc, provider=provider)
 
+    def get_layers(self, svc):
+        doc = http_json("GET", "%s/rest/services/%s" % (
+            self.server, "/".join(svc.rsplit(".", 1))),
+            {"f": "json", "token": self.token})
+        try:
+            return dict(("%d" % row["id"], "%s" % row["name"])
+                        for row in doc["layers"] + doc.get("tables", []))
+        except (KeyError, TypeError):
+            raise ServiceError("%s: the reply does not list layers" % svc)
+
     def get_item(self, item_id):
         base = "%s/content/items/%s" % (self.portal, item_id)
         fields = {"f": "json", "token": self.portal_token}
@@ -651,14 +690,14 @@ def converge(client, svc, want):
 
 # ------------------------------------------------------------------ commands
 
-def read_items(client, ids):
+def read_each(read, names):
     out = {}
-    for item_id in ids:
+    for name in names:
         try:
-            out[item_id] = client.get_item(item_id)
+            out[name] = read(name)
         except ServiceError as exc:
             say("%s" % exc, err=True)
-            out[item_id] = None
+            out[name] = None
     return out
 
 
@@ -677,6 +716,8 @@ def cmd_snapshot(args, client):
         items[item_id] = client.get_item(item_id)
     doc = {"format": FORMAT, "server": client.server, "services": services,
            "items": items, "withheld": withheld}
+    if args.layers:
+        doc["layers"] = dict((s, client.get_layers(s)) for s in args.service)
     say(json.dumps(doc, indent=1, sort_keys=True))
     for svc, names in sorted(withheld.items()):
         say("svcparity: %s: left out of the snapshot: %s"
@@ -704,7 +745,7 @@ def survey(state, client):
     return rows
 
 
-def report(rows, sharing, missing):
+def report(rows, sharing, layers, missing):
     for row in rows:
         for line in render(row):
             say(line)
@@ -712,25 +753,32 @@ def report(rows, sharing, missing):
         say("note: " + NO_PROVIDER % svc)
     for line in sharing:
         say("sharing (read-only, never restored): " + line)
+    for line in layers:
+        say("layers (read-only, never restored): " + line)
 
 
 def cmd_diff_restore(args, client, state, restore):
     rows = survey(state, client)
-    live_items = read_items(client, sorted(state["items"]))
+    live_items = read_each(client.get_item, sorted(state["items"]))
+    saved_layers = state.get("layers", {})
+    live_layers = read_each(client.get_layers, sorted(saved_layers))
+    layers = diff_layers(saved_layers, live_layers)
     sharing = diff_sharing(state["items"], live_items)
-    report(rows, sharing, no_provider(state))
+    report(rows, sharing, layers, no_provider(state))
     doubt = server_doubt(state, client)
     if doubt:
         say("note: " + doubt)
-    unreadable = any(r.error for r in rows) or None in live_items.values()
+    unreadable = (any(r.error for r in rows) or None in live_items.values()
+                  or None in live_layers.values())
     compared = sum(len(flatten(state["services"][r.svc]))
-                   for r in rows if not r.error) + len(state["items"])
+                   for r in rows if not r.error) + len(state["items"]) + sum(
+                       len(ids) for ids in saved_layers.values())
     pending = [r for r in rows if r.changes]
     failed = refused = False
-    left = len(sharing) + sum(len(r.changes) for r in pending)
+    left = len(sharing) + len(layers) + sum(len(r.changes) for r in pending)
     if restore and args.apply and pending:
         refused, failed, left = apply_restore(args, client, state, pending,
-                                              len(sharing))
+                                              len(sharing) + len(layers))
     elif restore and pending:
         say("Plan only. Nothing was written. Add --apply --backup FILE to "
             "restore.")
@@ -837,7 +885,7 @@ def run(args):
 # ---------------------------------------------------------------- command line
 
 ALLOWED = {
-    "snapshot": ("server", "service", "portal", "item"),
+    "snapshot": ("server", "service", "portal", "item", "layers"),
     "diff": ("server", "state", "portal"),
     "restore": ("server", "state", "portal", "apply", "backup",
                 "allow_edit_capabilities", "allow_other_server"),
@@ -845,7 +893,8 @@ ALLOWED = {
 }
 REQUIRED = {"snapshot": ("server", "service"), "diff": ("server", "state"),
             "restore": ("server", "state"), "self_test": ()}
-OPTIONS = ("server", "service", "state", "portal", "item", "apply", "backup",
+OPTIONS = ("server", "service", "state", "portal", "item", "layers", "apply",
+           "backup",
            "allow_edit_capabilities", "allow_other_server")
 
 
@@ -875,6 +924,9 @@ def build_parser():
                     "only for the read-only sharing diff")
     ap.add_argument("--item", action="append",
                     help="a portal item id whose sharing is recorded; repeat")
+    ap.add_argument("--layers", action="store_true",
+                    help="with --snapshot, also save the layer and table ids "
+                         "from the REST page of each service")
     ap.add_argument("--apply", action="store_true",
                     help="perform the restore. Without it nothing is written.")
     ap.add_argument("--backup", help="file for the pre-restore state; it must "
@@ -1014,6 +1066,7 @@ def make_stub():
 
         def __init__(self):
             self.services, self.running, self.items = {}, {}, {}
+            self.layers = {}
             self.fault, self.log, self.mint = {}, [], {}
             self.redirect_to = None
 
@@ -1059,6 +1112,10 @@ def make_stub():
             if path.startswith("/arcgis/admin/services/"):
                 return self.admin(method, path[len("/arcgis/admin/services/"):],
                                   sent, body)
+            if path.startswith("/arcgis/rest/services/"):
+                return self.reply(stub.layers.get(
+                    path[len("/arcgis/rest/services/"):],
+                    error("Service not started", 500)))
             if path.startswith("/portal/sharing/rest/content/items/"):
                 return self.portal(path.split("/")[-2:], sent)
             return self.reply(error("no such resource", 404))
@@ -1825,6 +1882,81 @@ def _self_test(stub, tmp, clock):
           and "VERDICT: MATCH" in out,
           "a diff against a snapshot with no provider says that dedicated or "
           "shared was not compared  <-- pinned defect")
+    # ---- layer ids
+    page = "Demo/Roads/MapServer"
+    stub.layers[page] = {"layers": [{"id": 0, "name": "Roads"},
+                                    {"id": 1, "name": "Signs"}],
+                         "tables": [{"id": 10, "name": "Notes"}]}
+    code, doc, err = snap("--service", SVC1, "--layers")
+    check(code == 0 and doc["layers"] == {
+        SVC1: {"0": "Roads", "1": "Signs", "10": "Notes"}},
+          "--layers records the id and name of every layer and table")
+    ids_path = save("ids.json", doc)
+    code, out, err = cli(["--diff", "--state", ids_path] + srv, **tok)
+    check(code == 0 and "VERDICT: MATCH" in out,
+          "and the same ids are no difference")
+    stub.layers[page] = {"layers": [{"id": 0, "name": "Signs"},
+                                    {"id": 1, "name": "Roads"},
+                                    {"id": 2, "name": "New"}]}
+    code, out, err = cli(["--diff", "--state", ids_path] + srv, **tok)
+    check(code == 1 and [l.split("restored): ")[1] for l in out.splitlines()
+                         if l.startswith("layers ")] == [
+        SVC1 + ": id 0 is Signs, saved Roads",
+        SVC1 + ": id 1 is Roads, saved Signs",
+        SVC1 + ": id 2 is New, saved (none)",
+        SVC1 + ": id 10 is (none), saved Notes"],
+          "an overwrite that reorders, adds and drops layers is reported id by "
+          "id, while every pool setting still matches  <-- pinned defect")
+    overwrite(SVC1)
+    code, out, err = cli(["--restore", "--state", ids_path, "--apply",
+                          "--backup", tmpfile("undo-ids.json")] + srv, **tok)
+    check(code == 1 and "restored and read back" in out,
+          "a restore puts the settings back and still exits 1 for the ids it "
+          "cannot  <-- pinned defect")
+    del stub.layers[page]
+    code, out, err = cli(["--diff", "--state", ids_path] + srv, **tok)
+    check(code == 3 and SVC1 + ": could not be read" in out,
+          "a REST page that does not answer is unreadable, not a match  "
+          "<-- pinned defect")
+    code, doc, err = snap("--service", SVC1, "--layers")
+    check(code == 3, "and a snapshot that cannot read the ids is not printed")
+    stub.layers[page] = {"currentVersion": 11.3}
+    code, doc, err = snap("--service", SVC1, "--layers")
+    check(code == 3 and "does not list layers" in err,
+          "a page with no layer list exits 3")
+    del stub.layers[page]
+    for bad in ([], {"x": {}}, {SVC1: []}, {SVC1: {"a": "b"}}):
+        bad_path = save("bad-layers.json", {
+            "format": FORMAT, "services": {}, "items": {}, "layers": bad})
+        check(cli(["--diff", "--state", bad_path] + srv, **tok)[0] == 64,
+              "a state file with layers %r is refused" % (bad,))
+
+    # ---- a restore that was killed between two services
+    code, doc, err = snap("--service", SVC1, "--service", SVC2)
+    two = save("two.json", doc)
+    overwrite(SVC1)
+    overwrite(SVC2)
+    keep_restore = globals()["restore_one"]
+
+    def killed(client, svc, want, before):
+        if svc == SVC2:
+            raise KeyboardInterrupt()
+        return keep_restore(client, svc, want, before)
+
+    globals()["restore_one"] = killed
+    try:
+        raises(lambda: cli(["--restore", "--state", two, "--apply", "--backup",
+                            tmpfile("undo-k1.json")] + srv, **tok),
+               KeyboardInterrupt, "a restore is killed after the first service")
+    finally:
+        globals()["restore_one"] = keep_restore
+    stub.log[:] = []
+    code, out, err = cli(["--restore", "--state", two, "--apply", "--backup",
+                          tmpfile("undo-k2.json")] + srv, **tok)
+    check(code == 0 and all(SVC2 in e[1] for e in posts()) and posts(),
+          "the same command with a new --backup finishes the rest and does "
+          "not write to the service already restored  <-- pinned defect")
+
     snap_path = tmpfile("before.json")
     code, out, err = cli(["--snapshot"] + srv + ["--service", SVC1, "--service",
                                                   SVC2] + por + ["--item", ITEM1],

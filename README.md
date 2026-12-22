@@ -79,7 +79,7 @@ PASS  a service whose JSON carries a credential-like key is never edited, becaus
 ...
 PASS  no token, password or extension credential appears in anything any run above printed or wrote
 --------------------------------------------------------------------
-222 assertions, 0 failed
+235 assertions, 0 failed
 ```
 
 ## Requirements
@@ -155,6 +155,7 @@ VERDICT: MATCH
 | `--state FILE` | diff, restore | A snapshot file. |
 | `--portal URL` | all | The portal URL, only for the read-only sharing diff. |
 | `--item ID` | snapshot | A portal item whose sharing is recorded. Repeat for more. |
+| `--layers` | snapshot | Also save the id and name of every layer and table. |
 | `--apply` | restore | Perform the restore. Without it, nothing is written. |
 | `--backup FILE` | restore | Where the pre-restore state goes. Required with `--apply`. The file must not exist. |
 | `--allow-edit-capabilities` | restore | Allow a restore that turns edit capabilities on. |
@@ -182,7 +183,7 @@ Exit codes:
 | Code | Verdict | Meaning |
 |---|---|---|
 | 0 | `MATCH` | Every saved setting matches, or was restored and read back. |
-| 1 | `DIFFERS` | The live service differs and was not fixed: a plan, a sharing difference, or a change the tool cannot make. |
+| 1 | `DIFFERS` | The live service differs and was not fixed: a plan, a sharing or layer id difference, or a change the tool cannot make. |
 | 2 | `FAILED` | An apply failed. The service was put back, or the output says it was not. |
 | 3 | `UNREADABLE` | A server, service or item could not be read. |
 | 4 | `UNVERIFIED` | The snapshot held nothing to compare. |
@@ -223,6 +224,27 @@ The tool also leaves out an extension property whose name looks like a credentia
 The name contains `pass`, `pwd`, `secret`, `cred`, `token`, `api key`, `dir`, `path`, `folder`,
 `url` or `uri`. The snapshot command names each one on standard error. The value never reaches a
 snapshot or a backup.
+
+## Layer ids are a read-only diff
+
+A web map asks for a layer by its id. When an overwrite reorders the map, id 3 is another layer,
+and every client draws the wrong one with no error. `--snapshot --layers` saves the id and name of
+every layer and table from the service's REST page, and `--diff` then reports each id that changed:
+
+```
+layers (read-only, never restored): Demo/Roads.MapServer: id 0 is Signs, saved Roads
+layers (read-only, never restored): Demo/Roads.MapServer: id 1 is Roads, saved Signs
+```
+
+An id cannot be put back through the Administrator API. Fix the order in the map, or turn on
+"Allow assignment of unique numeric IDs for sharing web layers", and publish again. The REST page
+answers only while the service is started, so a stopped service exits 3.
+
+## If a restore is stopped halfway
+
+Run the same command again with a new `--backup` file. A service that already matches is not
+written to, so the run continues with the ones that are left. Keep the first backup: it is the one
+that holds the settings from before the restore.
 
 ## Sharing is a read-only diff
 
@@ -347,9 +369,9 @@ These are the limits I know. Each one is a fact about the current code.
   ([Change Provider](https://developers.arcgis.com/rest/enterprise-administration/server/change-provider/)).
   The server's error is reported and the service is put back.
 - **TLS.** The tool fails on a certificate that your machine does not trust. Fix the trust store.
-- **Coverage.** Branch coverage on Windows with Python 3.13 is 100 percent (1324 of 1324 statements, 330 of 330 branches). No line is excluded
+- **Coverage.** Branch coverage on Windows with Python 3.13 is 100 percent (1395 of 1395 statements, 348 of 348 branches). No line is excluded
   and no line is unreachable offline. I did not measure coverage on Linux.
-- **Self-test counts.** The self-test prints 222 assertions on Windows with Python 3.13, 3.12, 3.10 and 3.9. The workflow in `.github/workflows/ci.yml` runs it on Windows and Ubuntu for every push.
+- **Self-test counts.** The self-test prints 235 assertions on Windows with Python 3.13, 3.10 and 3.9. The workflow in `.github/workflows/ci.yml` runs it on Windows and Ubuntu for every push.
 - **Busy hosts.** The self-test opens several hundred loopback connections. On a Windows host with its ephemeral ports used up (WinError 10048), reviewers saw many FAIL lines and exit 70 instead of a clean failure. The same test passed once the ports were free, so run it again.
 
 **What it does not compare**
